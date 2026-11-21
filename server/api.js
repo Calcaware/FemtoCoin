@@ -1,6 +1,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { performance } = require('node:perf_hooks');
 const Blockchain = require('../lib/chain');
 const Transaction = require('../lib/transaction');
 const { version: PKG_VERSION } = require('../package.json');
@@ -21,6 +22,13 @@ const DEFAULT_HEALTH_TTL_MS = 1000;
 const DEFAULT_HEALTH_HISTORY_SIZE = 20;
 const DEFAULT_MIN_FREE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MIN_FREE_INODES = 1000;
+const DEFAULT_MAX_WRITE_MS = 100;
+
+// A high resolution clock keeps a short probe write measurable. Tests can pass
+// their own clock to sample a known latency without waiting on the filesystem.
+function monotonicMs() {
+  return performance.now();
+}
 
 // Coerces a configured value into a positive whole number, falling back to a
 // safe default when the value is missing or invalid.
@@ -30,8 +38,12 @@ function resolvePositiveInt(value, fallback) {
 }
 
 // Coerces a configured byte count or duration into a whole non-negative number.
-// Zero is meaningful for both, so it is preserved instead of replaced.
+// Zero is meaningful for both, so it is preserved instead of replaced. An empty
+// environment variable is not zero though, it is a missing setting. Number('')
+// would silently disable a threshold, so treat blanks as missing instead.
 function resolveNonNegativeInt(value, fallback) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallback;
 }
@@ -336,9 +348,12 @@ function start(port, dataDir, options = {}) {
   });
   const minFreeBytes = options.minFreeBytes ?? process.env.FEMTOCHAIN_API_MIN_FREE_BYTES;
   const minFreeInodes = options.minFreeInodes ?? process.env.FEMTOCHAIN_API_MIN_FREE_INODES;
+  const maxWriteMs = options.maxWriteMs ?? process.env.FEMTOCHAIN_API_MAX_WRITE_MS;
   const healthCache = createHealthCache({
     ttlMs: options.healthTtl ?? process.env.FEMTOCHAIN_API_HEALTH_TTL,
-    compute: () => readChainState(chain, { minFreeBytes, minFreeInodes, statfs: options.statfs })
+    compute: () => readChainState(chain, {
+      minFreeBytes, minFreeInodes, maxWriteMs, statfs: options.statfs, clock: options.clock
+    })
   });
   const server = http.createServer((req, res) =>
     handle(req, res, { chain, port, apiToken, rateLimit, maxBodyBytes, rateLimiter, healthCache }));
@@ -509,19 +524,25 @@ function readFilesystemStats(dataDir, statfs = fs.statfsSync) {
 // exists but is mounted read-only, owned by another user, or out of space can
 // pass a permissions check yet fail on the next block append, so this writes
 // and removes a tiny probe file instead. The probe is removed on both paths so
-// a failing volume is not filled by the health check itself. Free space and
-// free inodes are reported alongside the verdict; falling below either
-// threshold is a warning, not a failed readiness check, so orchestrators do not
-// restart a node over resource pressure that it can still work through. A
-// volume can run out of inodes while plenty of bytes remain, which is why both
-// are sampled.
+// a failing volume is not filled by the health check itself. The write is
+// timed on every refresh, because a volume that still accepts writes can be
+// too slow for timely block appends. Free space, free inodes, and write latency
+// are reported alongside the verdict; crossing a threshold is a warning, not a
+// failed readiness check, so orchestrators do not restart a node over resource
+// pressure that it can still work through. A volume can run out of inodes while
+// plenty of bytes remain, which is why both are sampled.
 function checkStorageWritable(dataDir, options = {}) {
   const minFreeBytes = resolveNonNegativeInt(options.minFreeBytes, DEFAULT_MIN_FREE_BYTES);
   const minFreeInodes = resolveNonNegativeInt(options.minFreeInodes, DEFAULT_MIN_FREE_INODES);
+  const maxWriteMs = resolveNonNegativeInt(options.maxWriteMs, DEFAULT_MAX_WRITE_MS);
+  const clock = typeof options.clock === 'function' ? options.clock : monotonicMs;
   const result = {
     writable: false,
     path: dataDir || null,
     error: null,
+    writeDurationMs: null,
+    maxWriteMs,
+    slowWrite: false,
     freeBytes: null,
     minFreeBytes,
     lowSpace: false,
@@ -537,6 +558,7 @@ function checkStorageWritable(dataDir, options = {}) {
   }
 
   let probePath = null;
+  let writeStartedAt = null;
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     const stats = readFilesystemStats(dataDir, options.statfs);
@@ -547,10 +569,19 @@ function checkStorageWritable(dataDir, options = {}) {
     result.inodeError = stats.inodeError;
     result.lowInodes = stats.freeInodes !== null && stats.freeInodes < minFreeInodes;
     probePath = path.join(dataDir, `.femtochain-health-${process.pid}.tmp`);
+    writeStartedAt = clock();
     fs.writeFileSync(probePath, 'ok');
+    result.writeDurationMs = Math.max(0, clock() - writeStartedAt);
+    writeStartedAt = null;
+    result.slowWrite = maxWriteMs > 0 && result.writeDurationMs > maxWriteMs;
     fs.unlinkSync(probePath);
     result.writable = true;
   } catch (e) {
+    // A failed write still has a useful duration. It tells monitoring whether
+    // the volume rejected the write quickly or stalled before failing.
+    if (writeStartedAt !== null) {
+      result.writeDurationMs = Math.max(0, clock() - writeStartedAt);
+    }
     result.error = e.code || e.message;
     if (probePath) {
       try {
@@ -594,6 +625,9 @@ function sendHealth(res, chain, healthCache) {
     writable: false,
     path: chain.dataDir || null,
     error: 'Storage state unavailable',
+    writeDurationMs: null,
+    maxWriteMs: null,
+    slowWrite: false,
     freeBytes: null,
     minFreeBytes: null,
     lowSpace: false,
@@ -740,6 +774,7 @@ if (require.main === module) {
   let healthTtl = process.env.FEMTOCHAIN_API_HEALTH_TTL;
   let minFreeBytes = process.env.FEMTOCHAIN_API_MIN_FREE_BYTES;
   let minFreeInodes = process.env.FEMTOCHAIN_API_MIN_FREE_INODES;
+  let maxWriteMs = process.env.FEMTOCHAIN_API_MAX_WRITE_MS;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--port' || args[i] === '-p') port = parseInt(args[++i]);
@@ -755,12 +790,13 @@ if (require.main === module) {
     else if (args[i] === '--health-ttl') healthTtl = parseInt(args[++i]);
     else if (args[i] === '--min-free-bytes') minFreeBytes = parseInt(args[++i]);
     else if (args[i] === '--min-free-inodes') minFreeInodes = parseInt(args[++i]);
+    else if (args[i] === '--max-write-ms') maxWriteMs = parseInt(args[++i]);
   }
 
   start(port, dataDir, {
     apiToken, rateLimit, rateLimitMaxClients, maxBodyBytes,
     headersTimeout, requestTimeout, keepAliveTimeout, connectionsCheckingInterval,
-    healthTtl, minFreeBytes, minFreeInodes
+    healthTtl, minFreeBytes, minFreeInodes, maxWriteMs
   });
 }
 

@@ -213,6 +213,10 @@ describe('API Server (standalone)', () => {
     } else {
       assert.strictEqual(body.storage.inodeError, null);
     }
+    assert.ok(Number.isFinite(body.storage.writeDurationMs));
+    assert.ok(body.storage.writeDurationMs >= 0);
+    assert.ok(Number.isFinite(body.storage.maxWriteMs));
+    assert.strictEqual(typeof body.storage.slowWrite, 'boolean');
     // The writability probe must not leave its file behind.
     assert.deepStrictEqual(fs.readdirSync(dir).filter(name => name.endsWith('.tmp')), []);
   });
@@ -468,6 +472,8 @@ describe('API health cache', () => {
   it('falls back to a positive default TTL for invalid values', () => {
     assert.ok(createHealthCache({ ttlMs: 'abc' }).ttlMs > 0);
     assert.ok(createHealthCache({ ttlMs: -10 }).ttlMs > 0);
+    // A blank environment variable must not silently disable caching.
+    assert.ok(createHealthCache({ ttlMs: '' }).ttlMs > 0);
   });
 
   it('reports when the verdict was refreshed and how long it took', () => {
@@ -596,6 +602,53 @@ describe('API storage readiness', () => {
     assert.strictEqual(storage.path, null);
     assert.ok(storage.error);
     assert.strictEqual(storage.freeBytes, null);
+    assert.strictEqual(storage.writeDurationMs, null);
+    assert.strictEqual(storage.slowWrite, false);
+    assert.strictEqual(storage.maxWriteMs, 100);
+  });
+
+  it('times the probe write and warns when it exceeds the threshold', () => {
+    const dir = tempDir();
+    const readings = [100, 180];
+    let index = 0;
+    try {
+      const storage = checkStorageWritable(dir, {
+        clock: () => readings[index++],
+        maxWriteMs: 50
+      });
+      assert.strictEqual(storage.writable, true);
+      assert.strictEqual(storage.error, null);
+      assert.strictEqual(storage.writeDurationMs, 80);
+      assert.strictEqual(storage.maxWriteMs, 50);
+      assert.strictEqual(storage.slowWrite, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not warn for a fast write or when the latency threshold is disabled', () => {
+    const dir = tempDir();
+    try {
+      let index = 0;
+      const fast = checkStorageWritable(dir, {
+        clock: () => [200, 215][index++],
+        maxWriteMs: 100
+      });
+      assert.strictEqual(fast.writeDurationMs, 15);
+      assert.strictEqual(fast.slowWrite, false);
+
+      index = 0;
+      const disabled = checkStorageWritable(dir, {
+        clock: () => [300, 450][index++],
+        maxWriteMs: 0
+      });
+      assert.strictEqual(disabled.writeDurationMs, 150);
+      assert.strictEqual(disabled.maxWriteMs, 0);
+      assert.strictEqual(disabled.slowWrite, false);
+      assert.strictEqual(disabled.writable, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('reports free space and warns when it falls below the threshold', () => {
@@ -684,11 +737,18 @@ describe('API storage readiness', () => {
     try {
       const storage = checkStorageWritable(dir, {
         minFreeBytes: 'not-a-number',
-        minFreeInodes: -5
+        minFreeInodes: -5,
+        maxWriteMs: 'not-a-number'
       });
       assert.strictEqual(storage.minFreeBytes, 64 * 1024 * 1024);
       assert.strictEqual(storage.minFreeInodes, 1000);
+      assert.strictEqual(storage.maxWriteMs, 100);
       assert.strictEqual(storage.writable, true);
+
+      // An empty setting is missing, not a request to disable the warning.
+      const blank = checkStorageWritable(dir, { maxWriteMs: '   ' });
+      assert.strictEqual(blank.maxWriteMs, 100);
+      assert.strictEqual(blank.slowWrite, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -753,6 +813,30 @@ describe('API storage readiness', () => {
       assert.strictEqual(body.storage.lowInodes, true);
       assert.strictEqual(body.storage.inodeError, null);
       // Low inodes are a warning; they must not count as a failed refresh.
+      assert.strictEqual(body.healthCache.lastRefreshFailed, false);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a slow probe write without failing readiness', async () => {
+    let reading = 0;
+    const clock = () => (reading++ % 2 === 0 ? 1000 : 1260);
+    const { server, dir, port } = await startOnEphemeralPort({
+      healthTtl: 60000,
+      maxWriteMs: 100,
+      clock
+    });
+    try {
+      const { status, body } = await get(`http://127.0.0.1:${port}/health`);
+      assert.strictEqual(status, 200);
+      assert.strictEqual(body.status, 'ok');
+      assert.strictEqual(body.storage.writable, true);
+      assert.strictEqual(body.storage.writeDurationMs, 260);
+      assert.strictEqual(body.storage.maxWriteMs, 100);
+      assert.strictEqual(body.storage.slowWrite, true);
+      // Slow storage is a warning, so it must not count as a failed refresh.
       assert.strictEqual(body.healthCache.lastRefreshFailed, false);
     } finally {
       await closeServer(server);

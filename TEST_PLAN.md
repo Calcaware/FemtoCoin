@@ -45,6 +45,8 @@ The suite verifies:
 - the health probe verifies the chain data directory is writable, reports the storage verdict in the response, and returns 503 when a probe write fails
 - free space on the chain data volume is reported with a configurable low-space warning that does not fail readiness
 - free inode headroom is reported separately from free bytes, warns below its own threshold without failing readiness, and is reported as unknown on platforms that do not expose inode counts
+- storage probe writes are timed with a monotonic clock, report their duration even on failure, and set a configurable slow write warning without failing readiness
+- blank numeric settings fall back to defaults instead of disabling a threshold or the health cache
 - each server instance keeps its own rate limit store
 - CORS responses only trust configured or exact local origins
 - node-level limits for peer and message abuse
