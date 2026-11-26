@@ -1,7 +1,7 @@
 # TODO - FemtoCoin Project
 
 ## Project Status
-- ✅ All 157 tests pass
+- ✅ All 159 tests pass
 - ✅ TypeScript typecheck passes with strict mode
 - ✅ `npm audit` reports 0 vulnerabilities (protobufjs upgraded)
 - ✅ Phase 1 (hardening) from UPGRADE_PLAN.md is complete
@@ -18,6 +18,7 @@
 - ✅ Health endpoint reports free space on the chain data volume and warns below a configurable threshold before writes start failing
 - ✅ Health endpoint reports free inode headroom on the chain data volume, warns below a configurable threshold, and reports unknown counts explicitly on platforms that do not expose them
 - ✅ Health endpoint times the probe write and warns when it exceeds a configurable latency threshold
+- ✅ Health endpoint counts consecutive slow probe writes and exposes the current streak, worst streak, and total slow samples
 
 ## Phase 1: Completed ✅
 - [x] Upgrade protobufjs to patched version (8.8.0+)
@@ -48,7 +49,8 @@
 - [x] **Report free space headroom** - `GET /health` now samples free space with `statfs` on each refresh and includes `freeBytes`, `minFreeBytes`, `lowSpace`, and `freeBytesError` in its `storage` object. The threshold defaults to 64 MiB (`FEMTOCHAIN_API_MIN_FREE_BYTES` or `--min-free-bytes`, 0 disables the warning) and low space sets `lowSpace` while readiness stays `200`, so a filling volume is visible before the writability probe starts failing.
 - [x] **Report inode headroom** - `GET /health` now samples inode usage with `statfs` on each refresh, because a volume can run out of inodes while bytes remain. The `storage` object adds `freeInodes`, `minFreeInodes`, `lowInodes`, and `inodeError`. The threshold defaults to 1000 free inodes (`FEMTOCHAIN_API_MIN_FREE_INODES` or `--min-free-inodes`, 0 disables the warning) and low inodes set `lowInodes` while readiness stays `200`. Platforms that do not expose inode counts report `freeInodes` as null with an explanation instead of a false shortage, and byte accounting is unaffected by a missing inode count.
 - [x] **Measure storage write latency** - `checkStorageWritable()` in `server/api.js` now times each probe write with a monotonic clock and reports `writeDurationMs`, `maxWriteMs`, and `slowWrite` in the `storage` object of `GET /health`. The threshold defaults to 100 ms (`FEMTOCHAIN_API_MAX_WRITE_MS` or `--max-write-ms`, 0 disables the warning) and a slow write sets `slowWrite` while readiness stays `200`, matching the other resource warnings. The write is timed even when it fails so monitoring can tell a fast rejection from a stall. A blank configuration value is now treated as missing instead of zero, which previously could silently disable a threshold or the health cache.
-- [ ] **Track sustained slow writes** - Count consecutive slow probe writes and expose the streak in `GET /health` so one slow refresh does not look like ongoing degradation.
+- [x] **Track sustained slow writes** - `createHealthCache()` in `server/api.js` now counts consecutive slow probe writes from the storage verdict and exposes `slowWriteStreak`, `longestSlowWriteStreak`, and `slowWrites` in the `healthCache` object of `GET /health`. A fast refresh or a refresh with no storage sample clears the current streak, and readiness stays `200` because a slow volume is still writable.
+- [ ] **Track sustained resource warnings** - Apply the same streak tracking to low free space and low inode warnings so a brief dip does not look like ongoing pressure.
 - [ ] **Harden Docker containers** - Run as non-root user, add HEALTHCHECK in Dockerfile, proper volume permissions
 - [ ] **Improve error handling** - Consistent error reporting and graceful degradation across modules
 

@@ -553,6 +553,49 @@ describe('API health cache', () => {
     }
   });
 
+  it('counts consecutive slow probe writes and clears the streak on a fast refresh', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { slowWrite: true } },
+      { chainValid: true, storage: { slowWrite: true } },
+      { chainValid: true, storage: { slowWrite: false } },
+      { chainValid: true, storage: { slowWrite: true } },
+      // A refresh with no storage sample must not extend the streak.
+      { chainValid: true }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true, storage: { slowWrite: false } });
+
+    cache.read();
+    let snapshot = cache.snapshot();
+    assert.strictEqual(snapshot.slowWriteStreak, 1);
+    assert.strictEqual(snapshot.longestSlowWriteStreak, 1);
+    assert.strictEqual(snapshot.slowWrites, 1);
+
+    cache.read();
+    snapshot = cache.snapshot();
+    assert.strictEqual(snapshot.slowWriteStreak, 2);
+    assert.strictEqual(snapshot.longestSlowWriteStreak, 2);
+    assert.strictEqual(snapshot.slowWrites, 2);
+
+    cache.read();
+    snapshot = cache.snapshot();
+    assert.strictEqual(snapshot.slowWriteStreak, 0);
+    assert.strictEqual(snapshot.longestSlowWriteStreak, 2);
+    assert.strictEqual(snapshot.slowWrites, 2);
+
+    cache.read();
+    snapshot = cache.snapshot();
+    assert.strictEqual(snapshot.slowWriteStreak, 1);
+    assert.strictEqual(snapshot.longestSlowWriteStreak, 2);
+    assert.strictEqual(snapshot.slowWrites, 3);
+
+    cache.read();
+    snapshot = cache.snapshot();
+    assert.strictEqual(snapshot.slowWriteStreak, 0);
+    assert.strictEqual(snapshot.longestSlowWriteStreak, 2);
+    assert.strictEqual(snapshot.slowWrites, 3);
+  });
+
   it('reports freshness for on-demand validation when the TTL is zero', () => {
     const cache = createHealthCache({ ttlMs: 0 });
     cache.start(() => ({ chainValid: true, blocks: 1 }));
@@ -838,6 +881,62 @@ describe('API storage readiness', () => {
       assert.strictEqual(body.storage.slowWrite, true);
       // Slow storage is a warning, so it must not count as a failed refresh.
       assert.strictEqual(body.healthCache.lastRefreshFailed, false);
+      assert.strictEqual(body.healthCache.slowWriteStreak, 1);
+      assert.strictEqual(body.healthCache.longestSlowWriteStreak, 1);
+      assert.strictEqual(body.healthCache.slowWrites, 1);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks sustained slow writes across health refreshes', async () => {
+    let slow = true;
+    let reading = 0;
+    const clock = () => {
+      const delay = slow ? 260 : 20;
+      const value = 1000 + (reading % 2 === 0 ? 0 : delay);
+      reading += 1;
+      return value;
+    };
+    const { server, dir, port } = await startOnEphemeralPort({
+      healthTtl: 60000,
+      maxWriteMs: 100,
+      clock
+    });
+    const url = `http://127.0.0.1:${port}/health`;
+    try {
+      let observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.writeDurationMs, 260);
+      assert.strictEqual(observed.body.healthCache.slowWriteStreak, 1);
+
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.slowWrite, true);
+      assert.strictEqual(observed.body.healthCache.slowWriteStreak, 2);
+      assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
+      assert.strictEqual(observed.body.healthCache.slowWrites, 2);
+
+      slow = false;
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.writeDurationMs, 20);
+      assert.strictEqual(observed.body.storage.slowWrite, false);
+      assert.strictEqual(observed.body.healthCache.slowWriteStreak, 0);
+      assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
+      assert.strictEqual(observed.body.healthCache.slowWrites, 2);
+
+      slow = true;
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.slowWrite, true);
+      assert.strictEqual(observed.body.healthCache.slowWriteStreak, 1);
+      assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
+      assert.strictEqual(observed.body.healthCache.slowWrites, 3);
     } finally {
       await closeServer(server);
       fs.rmSync(dir, { recursive: true, force: true });

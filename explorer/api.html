@@ -57,7 +57,7 @@ const API = 'http://localhost:4000';
 const endpoints = [
   {
     method: 'GET', path: '/health',
-    desc: 'Liveness and readiness probe. Returns 200 when the chain is valid and the data directory accepts writes, 503 otherwise. Unauthenticated and exempt from rate limiting. The chain verdict is cached briefly (default 1s, tunable with FEMTOCHAIN_API_HEALTH_TTL), with cache freshness under <code>healthCache</code>. The <code>storage</code> object reports free space, free inodes, probe write duration, and resource warnings.',
+    desc: 'Liveness and readiness probe. Returns 200 when the chain is valid and the data directory accepts writes, 503 otherwise. Unauthenticated and exempt from rate limiting. The chain verdict is cached briefly (default 1s, tunable with FEMTOCHAIN_API_HEALTH_TTL), with cache freshness and slow write streaks under <code>healthCache</code>. The <code>storage</code> object reports free space, free inodes, probe write duration, and resource warnings.',
     tryArgs: null,
     curl: 'curl http://localhost:4000/health'
   },

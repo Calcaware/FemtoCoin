@@ -118,7 +118,9 @@ function createRateLimiter(options = {}) {
 // walks every block of the chain. This keeps the chain-derived part of the
 // verdict fresh on a timer so probes only ever read the last result and request
 // latency does not grow with chain length. Per-request fields such as uptime
-// and timestamp are still produced fresh by the caller.
+// and timestamp are still produced fresh by the caller. Consecutive slow probe
+// writes are counted here as well, because one slow refresh says little about
+// the volume while a run of them points to sustained degradation.
 function createHealthCache(options = {}) {
   const ttlMs = resolveDuration(options.ttlMs, DEFAULT_HEALTH_TTL_MS);
   const historySize = resolvePositiveInt(options.historySize, DEFAULT_HEALTH_HISTORY_SIZE);
@@ -126,6 +128,9 @@ function createHealthCache(options = {}) {
   let entry = null;
   let validations = 0;
   let failures = 0;
+  let slowWrites = 0;
+  let slowWriteStreak = 0;
+  let longestSlowWriteStreak = 0;
   let lastRefreshAt = null;
   let lastRefreshDurationMs = null;
   let lastSuccessAt = null;
@@ -156,6 +161,22 @@ function createHealthCache(options = {}) {
     // throw. Storage that cannot be written makes the node unhealthy even when
     // the chain itself still validates.
     if (isUnhealthyVerdict(value)) ok = false;
+
+    // Only a real storage sample continues or clears the streak. A producer
+    // that throws or omits storage gives no evidence either way, so the run is
+    // treated as broken rather than counted across a gap.
+    const storage = value && typeof value === 'object' ? value.storage : null;
+    if (storage && typeof storage.slowWrite === 'boolean') {
+      if (storage.slowWrite) {
+        slowWrites += 1;
+        slowWriteStreak += 1;
+        if (slowWriteStreak > longestSlowWriteStreak) longestSlowWriteStreak = slowWriteStreak;
+      } else {
+        slowWriteStreak = 0;
+      }
+    } else {
+      slowWriteStreak = 0;
+    }
 
     lastRefreshDurationMs = Math.max(0, Date.now() - startedAt);
     lastRefreshAt = now;
@@ -222,6 +243,9 @@ function createHealthCache(options = {}) {
       lastSuccessAt,
       lastFailureAt,
       lastRefreshFailed: history.length > 0 ? !history[history.length - 1].ok : null,
+      slowWriteStreak,
+      longestSlowWriteStreak,
+      slowWrites,
       validations,
       failures,
       recentFailures,

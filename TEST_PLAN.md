@@ -46,6 +46,7 @@ The suite verifies:
 - free space on the chain data volume is reported with a configurable low-space warning that does not fail readiness
 - free inode headroom is reported separately from free bytes, warns below its own threshold without failing readiness, and is reported as unknown on platforms that do not expose inode counts
 - storage probe writes are timed with a monotonic clock, report their duration even on failure, and set a configurable slow write warning without failing readiness
+- consecutive slow probe writes are counted across refreshes, cleared by a fast refresh, and reported without failing readiness
 - blank numeric settings fall back to defaults instead of disabling a threshold or the health cache
 - each server instance keeps its own rate limit store
 - CORS responses only trust configured or exact local origins
