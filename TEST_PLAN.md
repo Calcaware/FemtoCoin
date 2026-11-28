@@ -47,6 +47,8 @@ The suite verifies:
 - free inode headroom is reported separately from free bytes, warns below its own threshold without failing readiness, and is reported as unknown on platforms that do not expose inode counts
 - storage probe writes are timed with a monotonic clock, report their duration even on failure, and set a configurable slow write warning without failing readiness
 - consecutive slow probe writes are counted across refreshes, cleared by a fast refresh, and reported without failing readiness
+- consecutive low space and low inode warnings are counted independently, cleared by a healthy sample, and left alone when statfs provides no sample
+- an empty statfs result is reported as unknown storage headroom without failing readiness
 - blank numeric settings fall back to defaults instead of disabling a threshold or the health cache
 - each server instance keeps its own rate limit store
 - CORS responses only trust configured or exact local origins

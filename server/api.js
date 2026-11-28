@@ -114,13 +114,35 @@ function createRateLimiter(options = {}) {
   };
 }
 
+// Each resource warning keeps a current run, the worst run seen, and a total
+// count. Totals survive a recovery so monitoring can tell a long episode from
+// repeated short dips.
+function createStreak() {
+  return { current: 0, longest: 0, total: 0 };
+}
+
+// A refresh only updates a streak when the underlying sample exists. A missing
+// reading must not extend the run, but it must not prove the pressure ended
+// either, so the run is left untouched until the next real sample arrives.
+function recordStreak(streak, warned, sampled) {
+  if (!sampled) return;
+  if (warned) {
+    streak.current += 1;
+    streak.total += 1;
+    if (streak.current > streak.longest) streak.longest = streak.current;
+  } else {
+    streak.current = 0;
+  }
+}
+
 // Health probes are cheap to send but expensive to answer: the readiness check
 // walks every block of the chain. This keeps the chain-derived part of the
 // verdict fresh on a timer so probes only ever read the last result and request
 // latency does not grow with chain length. Per-request fields such as uptime
-// and timestamp are still produced fresh by the caller. Consecutive slow probe
-// writes are counted here as well, because one slow refresh says little about
-// the volume while a run of them points to sustained degradation.
+// and timestamp are still produced fresh by the caller. Consecutive resource
+// warnings are counted here as well, because one slow write or one low space
+// reading says little about the volume while a run of them points to sustained
+// degradation.
 function createHealthCache(options = {}) {
   const ttlMs = resolveDuration(options.ttlMs, DEFAULT_HEALTH_TTL_MS);
   const historySize = resolvePositiveInt(options.historySize, DEFAULT_HEALTH_HISTORY_SIZE);
@@ -128,9 +150,9 @@ function createHealthCache(options = {}) {
   let entry = null;
   let validations = 0;
   let failures = 0;
-  let slowWrites = 0;
-  let slowWriteStreak = 0;
-  let longestSlowWriteStreak = 0;
+  const slowWriteStreak = createStreak();
+  const lowSpaceStreak = createStreak();
+  const lowInodeStreak = createStreak();
   let lastRefreshAt = null;
   let lastRefreshDurationMs = null;
   let lastSuccessAt = null;
@@ -162,21 +184,18 @@ function createHealthCache(options = {}) {
     // the chain itself still validates.
     if (isUnhealthyVerdict(value)) ok = false;
 
-    // Only a real storage sample continues or clears the streak. A producer
-    // that throws or omits storage gives no evidence either way, so the run is
-    // treated as broken rather than counted across a gap.
+    // Only real samples continue or clear a streak. A producer that throws or
+    // omits storage gives no evidence either way, so a run survives the gap
+    // instead of being reported as resolved.
     const storage = value && typeof value === 'object' ? value.storage : null;
-    if (storage && typeof storage.slowWrite === 'boolean') {
-      if (storage.slowWrite) {
-        slowWrites += 1;
-        slowWriteStreak += 1;
-        if (slowWriteStreak > longestSlowWriteStreak) longestSlowWriteStreak = slowWriteStreak;
-      } else {
-        slowWriteStreak = 0;
-      }
-    } else {
-      slowWriteStreak = 0;
-    }
+    recordStreak(slowWriteStreak, storage && storage.slowWrite === true,
+      Boolean(storage && typeof storage.slowWrite === 'boolean'));
+    recordStreak(lowSpaceStreak, storage && storage.lowSpace === true,
+      Boolean(storage && typeof storage.lowSpace === 'boolean' &&
+        Number.isFinite(storage.freeBytes)));
+    recordStreak(lowInodeStreak, storage && storage.lowInodes === true,
+      Boolean(storage && typeof storage.lowInodes === 'boolean' &&
+        Number.isFinite(storage.freeInodes)));
 
     lastRefreshDurationMs = Math.max(0, Date.now() - startedAt);
     lastRefreshAt = now;
@@ -243,9 +262,15 @@ function createHealthCache(options = {}) {
       lastSuccessAt,
       lastFailureAt,
       lastRefreshFailed: history.length > 0 ? !history[history.length - 1].ok : null,
-      slowWriteStreak,
-      longestSlowWriteStreak,
-      slowWrites,
+      slowWriteStreak: slowWriteStreak.current,
+      longestSlowWriteStreak: slowWriteStreak.longest,
+      slowWrites: slowWriteStreak.total,
+      lowSpaceStreak: lowSpaceStreak.current,
+      longestLowSpaceStreak: lowSpaceStreak.longest,
+      lowSpaceWarnings: lowSpaceStreak.total,
+      lowInodeStreak: lowInodeStreak.current,
+      longestLowInodeStreak: lowInodeStreak.longest,
+      lowInodeWarnings: lowInodeStreak.total,
       validations,
       failures,
       recentFailures,
@@ -518,6 +543,11 @@ function readFilesystemStats(dataDir, statfs = fs.statfsSync) {
     const reason = e.code || e.message;
     result.error = reason;
     result.inodeError = reason;
+    return result;
+  }
+  if (!stats || typeof stats !== 'object') {
+    result.error = 'statfs returned no stats';
+    result.inodeError = result.error;
     return result;
   }
 

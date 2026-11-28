@@ -560,7 +560,7 @@ describe('API health cache', () => {
       { chainValid: true, storage: { slowWrite: true } },
       { chainValid: true, storage: { slowWrite: false } },
       { chainValid: true, storage: { slowWrite: true } },
-      // A refresh with no storage sample must not extend the streak.
+      // A refresh with no storage sample is not evidence of recovery.
       { chainValid: true }
     ];
     cache.start(() => verdicts.shift() || { chainValid: true, storage: { slowWrite: false } });
@@ -591,9 +591,68 @@ describe('API health cache', () => {
 
     cache.read();
     snapshot = cache.snapshot();
-    assert.strictEqual(snapshot.slowWriteStreak, 0);
+    assert.strictEqual(snapshot.slowWriteStreak, 1);
     assert.strictEqual(snapshot.longestSlowWriteStreak, 2);
     assert.strictEqual(snapshot.slowWrites, 3);
+  });
+
+  it('counts sustained low space warnings only when a byte sample exists', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 100 } },
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 200 } },
+      { chainValid: true, storage: { lowSpace: false, freeBytes: 1000000 } },
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 300 } },
+      // Unknown byte counts cannot extend the run or prove it has ended.
+      { chainValid: true, storage: { lowSpace: false, freeBytes: null } },
+      { chainValid: true, storage: { lowSpace: true } }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true });
+
+    const expected = [
+      [1, 1, 1],
+      [2, 2, 2],
+      [0, 2, 2],
+      [1, 2, 3],
+      [1, 2, 3],
+      [1, 2, 3]
+    ];
+    for (const [current, longest, total] of expected) {
+      cache.read();
+      const snapshot = cache.snapshot();
+      assert.strictEqual(snapshot.lowSpaceStreak, current);
+      assert.strictEqual(snapshot.longestLowSpaceStreak, longest);
+      assert.strictEqual(snapshot.lowSpaceWarnings, total);
+      assert.strictEqual(snapshot.lowInodeStreak, 0);
+    }
+  });
+
+  it('counts sustained low inode warnings independently of byte warnings', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { lowInodes: true, freeInodes: 5 } },
+      { chainValid: true, storage: { lowInodes: true, freeInodes: 3 } },
+      { chainValid: true, storage: { lowInodes: false, freeInodes: 500 } },
+      { chainValid: true, storage: { lowInodes: true, freeInodes: 4 } },
+      { chainValid: true, storage: { lowInodes: false, freeInodes: null } }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true });
+
+    const expected = [
+      [1, 1, 1],
+      [2, 2, 2],
+      [0, 2, 2],
+      [1, 2, 3],
+      [1, 2, 3]
+    ];
+    for (const [current, longest, total] of expected) {
+      cache.read();
+      const snapshot = cache.snapshot();
+      assert.strictEqual(snapshot.lowInodeStreak, current);
+      assert.strictEqual(snapshot.longestLowInodeStreak, longest);
+      assert.strictEqual(snapshot.lowInodeWarnings, total);
+      assert.strictEqual(snapshot.lowSpaceStreak, 0);
+    }
   });
 
   it('reports freshness for on-demand validation when the TTL is zero', () => {
@@ -775,6 +834,23 @@ describe('API storage readiness', () => {
     }
   });
 
+  it('reports an empty statfs result as unknown without failing readiness', () => {
+    const dir = tempDir();
+    try {
+      const storage = checkStorageWritable(dir, { statfs: () => null });
+      assert.strictEqual(storage.writable, true);
+      assert.strictEqual(storage.error, null);
+      assert.strictEqual(storage.freeBytes, null);
+      assert.strictEqual(storage.freeInodes, null);
+      assert.ok(storage.freeBytesError);
+      assert.ok(storage.inodeError);
+      assert.strictEqual(storage.lowSpace, false);
+      assert.strictEqual(storage.lowInodes, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to safe thresholds for invalid values', () => {
     const dir = tempDir();
     try {
@@ -937,6 +1013,63 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.healthCache.slowWriteStreak, 1);
       assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
       assert.strictEqual(observed.body.healthCache.slowWrites, 3);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks sustained resource warnings across health refreshes', async () => {
+    let lowSpace = true;
+    let lowInodes = true;
+    const statfs = () => ({
+      bsize: 4096,
+      bavail: lowSpace ? 1 : 1000000,
+      files: 1000000,
+      ffree: lowInodes ? 5 : 500000
+    });
+    const { server, dir, port } = await startOnEphemeralPort({
+      healthTtl: 60000,
+      minFreeBytes: 1000000,
+      minFreeInodes: 100,
+      statfs
+    });
+    const url = `http://127.0.0.1:${port}/health`;
+    try {
+      let observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.lowSpace, true);
+      assert.strictEqual(observed.body.storage.lowInodes, true);
+      assert.strictEqual(observed.body.healthCache.lowSpaceStreak, 1);
+      assert.strictEqual(observed.body.healthCache.lowInodeStreak, 1);
+
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.body.healthCache.lowSpaceStreak, 2);
+      assert.strictEqual(observed.body.healthCache.longestLowSpaceStreak, 2);
+      assert.strictEqual(observed.body.healthCache.lowSpaceWarnings, 2);
+      assert.strictEqual(observed.body.healthCache.lowInodeStreak, 2);
+      assert.strictEqual(observed.body.healthCache.longestLowInodeStreak, 2);
+      assert.strictEqual(observed.body.healthCache.lowInodeWarnings, 2);
+
+      lowSpace = false;
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.status, 200);
+      assert.strictEqual(observed.body.storage.lowSpace, false);
+      assert.strictEqual(observed.body.healthCache.lowSpaceStreak, 0);
+      assert.strictEqual(observed.body.healthCache.lowSpaceWarnings, 2);
+      assert.strictEqual(observed.body.healthCache.lowInodeStreak, 3);
+      assert.strictEqual(observed.body.healthCache.lowInodeWarnings, 3);
+
+      lowInodes = false;
+      server.healthCache.reset();
+      observed = await get(url);
+      assert.strictEqual(observed.body.storage.lowInodes, false);
+      assert.strictEqual(observed.body.healthCache.lowInodeStreak, 0);
+      assert.strictEqual(observed.body.healthCache.longestLowInodeStreak, 3);
+      assert.strictEqual(observed.body.healthCache.lowInodeWarnings, 3);
+      assert.strictEqual(observed.body.healthCache.lastRefreshFailed, false);
     } finally {
       await closeServer(server);
       fs.rmSync(dir, { recursive: true, force: true });
