@@ -655,6 +655,85 @@ describe('API health cache', () => {
     }
   });
 
+  it('timestamps low space episodes from the first warning to the first healthy sample', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 100 } },
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 200 } },
+      // A refresh without a byte sample is not evidence that the episode ended.
+      { chainValid: true },
+      { chainValid: true, storage: { lowSpace: false, freeBytes: 1000000 } },
+      { chainValid: true, storage: { lowSpace: true, freeBytes: 300 } }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true });
+
+    cache.read(1000);
+    let snapshot = cache.snapshot(1000);
+    assert.strictEqual(snapshot.lowSpaceEpisodes, 1);
+    assert.strictEqual(snapshot.lowSpaceEpisodeStartedAt, 1000);
+    assert.strictEqual(snapshot.lowSpaceEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.lowSpaceEpisodeDurationMs, 0);
+    assert.strictEqual(snapshot.longestLowSpaceEpisodeDurationMs, null);
+
+    cache.read(2000);
+    snapshot = cache.snapshot(2500);
+    assert.strictEqual(snapshot.lowSpaceEpisodeStartedAt, 1000);
+    assert.strictEqual(snapshot.lowSpaceEpisodeDurationMs, 1500);
+
+    cache.read(3000);
+    snapshot = cache.snapshot(3000);
+    assert.strictEqual(snapshot.lowSpaceEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.lowSpaceEpisodeDurationMs, 2000);
+
+    cache.read(4000);
+    snapshot = cache.snapshot(6000);
+    assert.strictEqual(snapshot.lowSpaceStreak, 0);
+    assert.strictEqual(snapshot.lowSpaceEpisodeEndedAt, 4000);
+    assert.strictEqual(snapshot.lowSpaceEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.longestLowSpaceEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.lowSpaceEpisodes, 1);
+
+    cache.read(7000);
+    snapshot = cache.snapshot(7000);
+    assert.strictEqual(snapshot.lowSpaceEpisodes, 2);
+    assert.strictEqual(snapshot.lowSpaceEpisodeStartedAt, 7000);
+    assert.strictEqual(snapshot.lowSpaceEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.lowSpaceEpisodeDurationMs, 0);
+    assert.strictEqual(snapshot.lowInodeEpisodes, 0);
+  });
+
+  it('ends low inode episodes only when a real inode sample recovers', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { lowInodes: true, freeInodes: 5 } },
+      // An unknown inode count cannot prove the episode ended.
+      { chainValid: true, storage: { lowInodes: false, freeInodes: null } },
+      { chainValid: true },
+      { chainValid: true, storage: { lowInodes: false, freeInodes: 500 } }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true });
+
+    cache.read(1000);
+    cache.read(2000);
+    let snapshot = cache.snapshot(2500);
+    assert.strictEqual(snapshot.lowInodeStreak, 1);
+    assert.strictEqual(snapshot.lowInodeEpisodeStartedAt, 1000);
+    assert.strictEqual(snapshot.lowInodeEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.lowInodeEpisodeDurationMs, 1500);
+
+    cache.read(3000);
+    snapshot = cache.snapshot(3000);
+    assert.strictEqual(snapshot.lowInodeEpisodeEndedAt, null);
+
+    cache.read(4000);
+    snapshot = cache.snapshot(5000);
+    assert.strictEqual(snapshot.lowInodeStreak, 0);
+    assert.strictEqual(snapshot.lowInodeEpisodeEndedAt, 4000);
+    assert.strictEqual(snapshot.lowInodeEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.longestLowInodeEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.lowSpaceEpisodes, 0);
+  });
+
   it('reports freshness for on-demand validation when the TTL is zero', () => {
     const cache = createHealthCache({ ttlMs: 0 });
     cache.start(() => ({ chainValid: true, blocks: 1 }));
@@ -1042,6 +1121,12 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.storage.lowInodes, true);
       assert.strictEqual(observed.body.healthCache.lowSpaceStreak, 1);
       assert.strictEqual(observed.body.healthCache.lowInodeStreak, 1);
+      assert.strictEqual(observed.body.healthCache.lowSpaceEpisodes, 1);
+      assert.strictEqual(observed.body.healthCache.lowInodeEpisodes, 1);
+      assert.ok(Number.isFinite(observed.body.healthCache.lowSpaceEpisodeStartedAt));
+      assert.ok(Number.isFinite(observed.body.healthCache.lowInodeEpisodeStartedAt));
+      assert.strictEqual(observed.body.healthCache.lowSpaceEpisodeEndedAt, null);
+      assert.strictEqual(observed.body.healthCache.lowInodeEpisodeEndedAt, null);
 
       server.healthCache.reset();
       observed = await get(url);
@@ -1059,6 +1144,8 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.storage.lowSpace, false);
       assert.strictEqual(observed.body.healthCache.lowSpaceStreak, 0);
       assert.strictEqual(observed.body.healthCache.lowSpaceWarnings, 2);
+      assert.ok(Number.isFinite(observed.body.healthCache.lowSpaceEpisodeEndedAt));
+      assert.ok(observed.body.healthCache.lowSpaceEpisodeDurationMs >= 0);
       assert.strictEqual(observed.body.healthCache.lowInodeStreak, 3);
       assert.strictEqual(observed.body.healthCache.lowInodeWarnings, 3);
 
@@ -1069,6 +1156,8 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.healthCache.lowInodeStreak, 0);
       assert.strictEqual(observed.body.healthCache.longestLowInodeStreak, 3);
       assert.strictEqual(observed.body.healthCache.lowInodeWarnings, 3);
+      assert.ok(Number.isFinite(observed.body.healthCache.lowInodeEpisodeEndedAt));
+      assert.ok(observed.body.healthCache.lowInodeEpisodeDurationMs >= 0);
       assert.strictEqual(observed.body.healthCache.lastRefreshFailed, false);
     } finally {
       await closeServer(server);

@@ -1,7 +1,7 @@
 # TODO - FemtoCoin Project
 
 ## Project Status
-- ✅ All 163 tests pass
+- ✅ All 165 tests pass
 - ✅ TypeScript typecheck passes with strict mode
 - ✅ `npm audit` reports 0 vulnerabilities (protobufjs upgraded)
 - ✅ Phase 1 (hardening) from UPGRADE_PLAN.md is complete
@@ -20,6 +20,7 @@
 - ✅ Health endpoint times the probe write and warns when it exceeds a configurable latency threshold
 - ✅ Health endpoint counts consecutive slow probe writes and exposes the current streak, worst streak, and total slow samples
 - ✅ Health endpoint tracks sustained low space and low inode warnings independently of each other
+- ✅ Health endpoint timestamps low space and low inode episodes, so an ongoing outage is distinguishable from repeated short dips
 
 ## Phase 1: Completed ✅
 - [x] Upgrade protobufjs to patched version (8.8.0+)
@@ -52,7 +53,8 @@
 - [x] **Measure storage write latency** - `checkStorageWritable()` in `server/api.js` now times each probe write with a monotonic clock and reports `writeDurationMs`, `maxWriteMs`, and `slowWrite` in the `storage` object of `GET /health`. The threshold defaults to 100 ms (`FEMTOCHAIN_API_MAX_WRITE_MS` or `--max-write-ms`, 0 disables the warning) and a slow write sets `slowWrite` while readiness stays `200`, matching the other resource warnings. The write is timed even when it fails so monitoring can tell a fast rejection from a stall. A blank configuration value is now treated as missing instead of zero, which previously could silently disable a threshold or the health cache.
 - [x] **Track sustained slow writes** - `createHealthCache()` in `server/api.js` now counts consecutive slow probe writes from the storage verdict and exposes `slowWriteStreak`, `longestSlowWriteStreak`, and `slowWrites` in the `healthCache` object of `GET /health`. A fast refresh clears the current streak, while a refresh with no storage sample leaves it alone because it gives no evidence of recovery. Readiness stays `200` because a slow volume is still writable.
 - [x] **Track sustained resource warnings** - `createHealthCache()` now applies the same streak tracking to low free space and low inode warnings, exposing `lowSpaceStreak`, `longestLowSpaceStreak`, `lowSpaceWarnings`, `lowInodeStreak`, `longestLowInodeStreak`, and `lowInodeWarnings` in `GET /health`. The two warnings are tracked independently; a healthy reading clears that warning's current run, while a missing `statfs` reading leaves it untouched. Readiness stays `200` because pressure alone does not stop block writes. An empty `statfs` result is now reported as unknown headroom instead of a write failure.
-- [ ] **Timestamp resource warning episodes** - Record when low space and low inode streaks begin and end so monitoring can tell an ongoing episode from repeated short dips without inferring duration from refresh counts.
+- [x] **Timestamp resource warning episodes** - `createHealthCache()` in `server/api.js` now records when a low space or low inode streak begins and ends. The `healthCache` object of `GET /health` adds `lowSpaceEpisodeStartedAt`, `lowSpaceEpisodeEndedAt`, `lowSpaceEpisodeDurationMs`, `longestLowSpaceEpisodeDurationMs`, and `lowSpaceEpisodes`, plus the `lowInodeEpisodeStartedAt`, `lowInodeEpisodeEndedAt`, `lowInodeEpisodeDurationMs`, `longestLowInodeEpisodeDurationMs`, and `lowInodeEpisodes` equivalents. An episode starts on the first warned sample and ends on the first healthy one, so a gap in `statfs` samples does not split one episode in two. The duration is the elapsed time of the running episode, or the final length of the most recent one after it ends, and readiness stays `200` throughout.
+- [ ] **Timestamp slow write episodes** - Apply the same start and end timestamps and episode counts to slow probe write runs so every resource warning is reported as an episodic event instead of only a streak length.
 - [ ] **Harden Docker containers** - Run as non-root user, add HEALTHCHECK in Dockerfile, proper volume permissions
 - [ ] **Improve error handling** - Consistent error reporting and graceful degradation across modules
 

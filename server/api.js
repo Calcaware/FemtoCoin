@@ -114,25 +114,60 @@ function createRateLimiter(options = {}) {
   };
 }
 
-// Each resource warning keeps a current run, the worst run seen, and a total
-// count. Totals survive a recovery so monitoring can tell a long episode from
-// repeated short dips.
+// Each resource warning keeps a current run, the worst run seen, a total count,
+// and the wall clock bounds of the episode. The timestamps let monitoring tell
+// an ongoing outage from a series of short dips without multiplying refresh
+// counts by the refresh interval.
 function createStreak() {
-  return { current: 0, longest: 0, total: 0 };
+  return {
+    current: 0,
+    longest: 0,
+    total: 0,
+    episodes: 0,
+    startedAt: null,
+    endedAt: null,
+    lastDurationMs: null,
+    longestDurationMs: null
+  };
 }
 
 // A refresh only updates a streak when the underlying sample exists. A missing
 // reading must not extend the run, but it must not prove the pressure ended
-// either, so the run is left untouched until the next real sample arrives.
-function recordStreak(streak, warned, sampled) {
+// either, so the run is left untouched until the next real sample arrives. An
+// episode starts on the first warned sample and ends on the first healthy one,
+// which is why a gap in the middle does not split one episode into two.
+function recordStreak(streak, warned, sampled, now = Date.now()) {
   if (!sampled) return;
   if (warned) {
+    if (streak.current === 0) {
+      streak.startedAt = now;
+      streak.endedAt = null;
+      streak.episodes += 1;
+    }
     streak.current += 1;
     streak.total += 1;
     if (streak.current > streak.longest) streak.longest = streak.current;
-  } else {
-    streak.current = 0;
+    return;
   }
+  if (streak.current === 0) return;
+  streak.current = 0;
+  streak.endedAt = now;
+  if (streak.startedAt !== null) {
+    const duration = Math.max(0, now - streak.startedAt);
+    streak.lastDurationMs = duration;
+    if (streak.longestDurationMs === null || duration > streak.longestDurationMs) {
+      streak.longestDurationMs = duration;
+    }
+  }
+}
+
+// Reports how long the current episode has lasted, or how long the most recent
+// one lasted after it ends. Clamping keeps an out-of-order caller clock from
+// producing a negative duration.
+function streakEpisodeDurationMs(streak, now) {
+  if (streak.startedAt === null) return null;
+  if (streak.current > 0) return Math.max(0, now - streak.startedAt);
+  return streak.lastDurationMs;
 }
 
 // Health probes are cheap to send but expensive to answer: the readiness check
@@ -189,13 +224,13 @@ function createHealthCache(options = {}) {
     // instead of being reported as resolved.
     const storage = value && typeof value === 'object' ? value.storage : null;
     recordStreak(slowWriteStreak, storage && storage.slowWrite === true,
-      Boolean(storage && typeof storage.slowWrite === 'boolean'));
+      Boolean(storage && typeof storage.slowWrite === 'boolean'), now);
     recordStreak(lowSpaceStreak, storage && storage.lowSpace === true,
       Boolean(storage && typeof storage.lowSpace === 'boolean' &&
-        Number.isFinite(storage.freeBytes)));
+        Number.isFinite(storage.freeBytes)), now);
     recordStreak(lowInodeStreak, storage && storage.lowInodes === true,
       Boolean(storage && typeof storage.lowInodes === 'boolean' &&
-        Number.isFinite(storage.freeInodes)));
+        Number.isFinite(storage.freeInodes)), now);
 
     lastRefreshDurationMs = Math.max(0, Date.now() - startedAt);
     lastRefreshAt = now;
@@ -268,9 +303,19 @@ function createHealthCache(options = {}) {
       lowSpaceStreak: lowSpaceStreak.current,
       longestLowSpaceStreak: lowSpaceStreak.longest,
       lowSpaceWarnings: lowSpaceStreak.total,
+      lowSpaceEpisodes: lowSpaceStreak.episodes,
+      lowSpaceEpisodeStartedAt: lowSpaceStreak.startedAt,
+      lowSpaceEpisodeEndedAt: lowSpaceStreak.endedAt,
+      lowSpaceEpisodeDurationMs: streakEpisodeDurationMs(lowSpaceStreak, now),
+      longestLowSpaceEpisodeDurationMs: lowSpaceStreak.longestDurationMs,
       lowInodeStreak: lowInodeStreak.current,
       longestLowInodeStreak: lowInodeStreak.longest,
       lowInodeWarnings: lowInodeStreak.total,
+      lowInodeEpisodes: lowInodeStreak.episodes,
+      lowInodeEpisodeStartedAt: lowInodeStreak.startedAt,
+      lowInodeEpisodeEndedAt: lowInodeStreak.endedAt,
+      lowInodeEpisodeDurationMs: streakEpisodeDurationMs(lowInodeStreak, now),
+      longestLowInodeEpisodeDurationMs: lowInodeStreak.longestDurationMs,
       validations,
       failures,
       recentFailures,
