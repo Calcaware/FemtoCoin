@@ -596,6 +596,53 @@ describe('API health cache', () => {
     assert.strictEqual(snapshot.slowWrites, 3);
   });
 
+  it('timestamps slow write episodes from the first slow probe to the first fast one', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, storage: { slowWrite: true } },
+      { chainValid: true, storage: { slowWrite: true } },
+      // A refresh without a storage sample is not evidence that the episode ended.
+      { chainValid: true },
+      { chainValid: true, storage: { slowWrite: false } },
+      { chainValid: true, storage: { slowWrite: true } }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true });
+
+    cache.read(1000);
+    let snapshot = cache.snapshot(1000);
+    assert.strictEqual(snapshot.slowWriteEpisodes, 1);
+    assert.strictEqual(snapshot.slowWriteEpisodeStartedAt, 1000);
+    assert.strictEqual(snapshot.slowWriteEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.slowWriteEpisodeDurationMs, 0);
+    assert.strictEqual(snapshot.longestSlowWriteEpisodeDurationMs, null);
+
+    cache.read(2000);
+    snapshot = cache.snapshot(2500);
+    assert.strictEqual(snapshot.slowWriteEpisodeStartedAt, 1000);
+    assert.strictEqual(snapshot.slowWriteEpisodeDurationMs, 1500);
+
+    cache.read(3000);
+    snapshot = cache.snapshot(3000);
+    assert.strictEqual(snapshot.slowWriteEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.slowWriteEpisodeDurationMs, 2000);
+
+    cache.read(4000);
+    snapshot = cache.snapshot(6000);
+    assert.strictEqual(snapshot.slowWriteStreak, 0);
+    assert.strictEqual(snapshot.slowWriteEpisodeEndedAt, 4000);
+    assert.strictEqual(snapshot.slowWriteEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.longestSlowWriteEpisodeDurationMs, 3000);
+    assert.strictEqual(snapshot.slowWriteEpisodes, 1);
+
+    cache.read(7000);
+    snapshot = cache.snapshot(7000);
+    assert.strictEqual(snapshot.slowWriteEpisodes, 2);
+    assert.strictEqual(snapshot.slowWriteEpisodeStartedAt, 7000);
+    assert.strictEqual(snapshot.slowWriteEpisodeEndedAt, null);
+    assert.strictEqual(snapshot.slowWriteEpisodeDurationMs, 0);
+    assert.strictEqual(snapshot.lowSpaceEpisodes, 0);
+  });
+
   it('counts sustained low space warnings only when a byte sample exists', () => {
     const cache = createHealthCache({ ttlMs: 0 });
     const verdicts = [
@@ -1065,6 +1112,10 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.status, 200);
       assert.strictEqual(observed.body.storage.writeDurationMs, 260);
       assert.strictEqual(observed.body.healthCache.slowWriteStreak, 1);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodes, 1);
+      assert.ok(Number.isFinite(observed.body.healthCache.slowWriteEpisodeStartedAt));
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodeEndedAt, null);
+      assert.strictEqual(observed.body.healthCache.longestSlowWriteEpisodeDurationMs, null);
 
       server.healthCache.reset();
       observed = await get(url);
@@ -1073,6 +1124,8 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.healthCache.slowWriteStreak, 2);
       assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
       assert.strictEqual(observed.body.healthCache.slowWrites, 2);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodes, 1);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodeEndedAt, null);
 
       slow = false;
       server.healthCache.reset();
@@ -1083,6 +1136,9 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.healthCache.slowWriteStreak, 0);
       assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
       assert.strictEqual(observed.body.healthCache.slowWrites, 2);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodes, 1);
+      assert.ok(Number.isFinite(observed.body.healthCache.slowWriteEpisodeEndedAt));
+      assert.ok(observed.body.healthCache.slowWriteEpisodeDurationMs >= 0);
 
       slow = true;
       server.healthCache.reset();
@@ -1092,6 +1148,8 @@ describe('API storage readiness', () => {
       assert.strictEqual(observed.body.healthCache.slowWriteStreak, 1);
       assert.strictEqual(observed.body.healthCache.longestSlowWriteStreak, 2);
       assert.strictEqual(observed.body.healthCache.slowWrites, 3);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodes, 2);
+      assert.strictEqual(observed.body.healthCache.slowWriteEpisodeEndedAt, null);
     } finally {
       await closeServer(server);
       fs.rmSync(dir, { recursive: true, force: true });

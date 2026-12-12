@@ -49,6 +49,7 @@ The suite verifies:
 - consecutive slow probe writes are counted across refreshes, cleared by a fast refresh, and reported without failing readiness
 - consecutive low space and low inode warnings are counted independently, cleared by a healthy sample, and left alone when statfs provides no sample
 - low space and low inode episodes record when they start and end, keep the duration of the running or most recent episode, and only close on a real healthy sample
+- slow write episodes record when they start and end, keep the duration of the running or most recent episode, and only close on a real fast sample
 - an empty statfs result is reported as unknown storage headroom without failing readiness
 - blank numeric settings fall back to defaults instead of disabling a threshold or the health cache
 - each server instance keeps its own rate limit store
