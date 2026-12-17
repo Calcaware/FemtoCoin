@@ -192,6 +192,11 @@ function createHealthCache(options = {}) {
   let lastRefreshDurationMs = null;
   let lastSuccessAt = null;
   let lastFailureAt = null;
+  let lastStatus = null;
+  let lastTransitionAt = null;
+  let currentRunLength = 0;
+  let healthyTransitions = 0;
+  let unhealthyTransitions = 0;
   // A bounded, oldest-first record of recent refresh outcomes. The last verdict
   // alone cannot show flapping: one failed refresh followed by a success would
   // otherwise disappear without a trace.
@@ -242,6 +247,19 @@ function createHealthCache(options = {}) {
       failures += 1;
       lastFailureAt = now;
     }
+
+    const status = ok ? 'healthy' : 'unhealthy';
+    if (lastStatus === null) {
+      currentRunLength = 1;
+    } else if (status === lastStatus) {
+      currentRunLength += 1;
+    } else {
+      lastTransitionAt = now;
+      currentRunLength = 1;
+      if (status === 'healthy') healthyTransitions += 1;
+      else unhealthyTransitions += 1;
+    }
+    lastStatus = status;
 
     history.push({ at: now, ok });
     while (history.length > historySize) history.shift();
@@ -297,6 +315,12 @@ function createHealthCache(options = {}) {
       lastSuccessAt,
       lastFailureAt,
       lastRefreshFailed: history.length > 0 ? !history[history.length - 1].ok : null,
+      status: lastStatus,
+      lastTransitionAt,
+      currentRunLength,
+      healthyTransitions,
+      unhealthyTransitions,
+      transitions: healthyTransitions + unhealthyTransitions,
       slowWriteStreak: slowWriteStreak.current,
       longestSlowWriteStreak: slowWriteStreak.longest,
       slowWrites: slowWriteStreak.total,

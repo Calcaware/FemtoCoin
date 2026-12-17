@@ -553,6 +553,56 @@ describe('API health cache', () => {
     }
   });
 
+  it('tracks readiness transitions and current run length', () => {
+    const cache = createHealthCache({ ttlMs: 0 });
+    const verdicts = [
+      { chainValid: true, blocks: 1 },
+      { chainValid: true, blocks: 1 },
+      { chainValid: false, blocks: 1 },
+      { chainValid: false, blocks: 1 },
+      { chainValid: true, blocks: 1 }
+    ];
+    cache.start(() => verdicts.shift() || { chainValid: true, blocks: 1 });
+
+    cache.read(1000);
+    let snapshot = cache.snapshot(1000);
+    assert.strictEqual(snapshot.status, 'healthy');
+    assert.strictEqual(snapshot.lastTransitionAt, null);
+    assert.strictEqual(snapshot.currentRunLength, 1);
+    assert.strictEqual(snapshot.healthyTransitions, 0);
+    assert.strictEqual(snapshot.unhealthyTransitions, 0);
+    assert.strictEqual(snapshot.transitions, 0);
+
+    cache.read(2000);
+    snapshot = cache.snapshot(2000);
+    assert.strictEqual(snapshot.status, 'healthy');
+    assert.strictEqual(snapshot.currentRunLength, 2);
+    assert.strictEqual(snapshot.transitions, 0);
+
+    cache.read(3000);
+    snapshot = cache.snapshot(3000);
+    assert.strictEqual(snapshot.status, 'unhealthy');
+    assert.strictEqual(snapshot.lastTransitionAt, 3000);
+    assert.strictEqual(snapshot.currentRunLength, 1);
+    assert.strictEqual(snapshot.healthyTransitions, 0);
+    assert.strictEqual(snapshot.unhealthyTransitions, 1);
+    assert.strictEqual(snapshot.transitions, 1);
+
+    cache.read(4000);
+    snapshot = cache.snapshot(4000);
+    assert.strictEqual(snapshot.currentRunLength, 2);
+    assert.strictEqual(snapshot.transitions, 1);
+
+    cache.read(5000);
+    snapshot = cache.snapshot(5000);
+    assert.strictEqual(snapshot.status, 'healthy');
+    assert.strictEqual(snapshot.lastTransitionAt, 5000);
+    assert.strictEqual(snapshot.currentRunLength, 1);
+    assert.strictEqual(snapshot.healthyTransitions, 1);
+    assert.strictEqual(snapshot.unhealthyTransitions, 1);
+    assert.strictEqual(snapshot.transitions, 2);
+  });
+
   it('counts consecutive slow probe writes and clears the streak on a fast refresh', () => {
     const cache = createHealthCache({ ttlMs: 0 });
     const verdicts = [
